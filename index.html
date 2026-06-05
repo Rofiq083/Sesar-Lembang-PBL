@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WebGIS Risiko Sesar Lembang</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.css">
+<style>
+html,body,#map{height:100%;margin:0}
+#panel{
+position:absolute;top:10px;right:10px;z-index:1000;
+background:#fff;padding:10px;border-radius:10px;
+width:280px;box-shadow:0 2px 10px rgba(0,0,0,.25);
+font-family:Arial,sans-serif;
+}
+#panel.hidden{display:none}
+#toggle{
+position:absolute;top:10px;right:10px;z-index:1100;
+background:white;border:none;border-radius:8px;padding:10px;cursor:pointer;
+box-shadow:0 2px 10px rgba(0,0,0,.25);
+}
+.floating{
+position:absolute;bottom:20px;right:20px;z-index:1100;
+background:white;border:none;border-radius:50%;
+width:50px;height:50px;font-size:24px;cursor:pointer;
+box-shadow:0 2px 10px rgba(0,0,0,.25);
+display:flex;align-items:center;justify-content:center;
+}
+.btn{width:100%;margin-top:5px;padding:5px;cursor:pointer}
+#legend{
+position:absolute;bottom:20px;left:10px;z-index:1000;
+background:white;padding:10px;border-radius:8px;
+font-family:Arial,sans-serif;font-size:12px;box-shadow:0 2px 10px rgba(0,0,0,.2);
+}
+.leg-item{margin:4px 0;display:flex;align-items:center}
+.leg-color{width:20px;height:10px;margin-right:8px;border:1px solid #000}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<button id="toggle">✕</button>
+<div id="panel">
+<h3>Info Risiko Sesar</h3>
+<p>GPS: <span id="gps">Mencari satelit...</span></p>
+<p>Status: <span id="risk">Menghitung posisi...</span></p>
+<button class="btn" onclick="buatRute()">Buat Rute Evakuasi</button>
+<button class="btn" onclick="hapusRute()">Hapus Rute</button>
+</div>
+
+<div id="legend">
+<h4>Legenda</h4>
+<div class="leg-item"><div class="leg-color" style="background:#bdc3c7;opacity:0.5"></div>Batas Desa</div>
+<div class="leg-item"><div class="leg-color" style="background:#ff0000"></div>Buffer Patahan</div>
+</div>
+
+<button class="floating" onclick="fokusGPS()">📍</button>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-omnivore@0.3.4/leaflet-omnivore.min.js"></script>
+<script src="https://unpkg.com/leaflet-routing-machine@3.2.12/dist/leaflet-routing-machine.min.js"></script>
+<script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+
+<script>
+const map = L.map('map').setView([-6.83, 107.60], 12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+document.getElementById('toggle').onclick=()=>{
+ const p=document.getElementById('panel');
+ p.classList.toggle('hidden');
+ document.getElementById('toggle').innerText=p.classList.contains('hidden')?'☰':'✕';
+};
+
+// Memuat KML Sesar Lembang
+const kml = omnivore.kml('SESAR_LEMBANG.kml').addTo(map);
+
+let user, userCircle, userPos, safePoint, route;
+
+// ========== PERBAIKAN SISTEM GEOLOCATION GPS REALTIME ==========
+function mulaiPelacakanGPS() {
+  if (!navigator.geolocation) {
+    document.getElementById('gps').innerText = "Koneksi GPS tidak didukung browser";
+    return;
+  }
+
+  // Melacak koordinat secara terus-menerus (Realtime)
+  navigator.geolocation.watchPosition(
+    (position) => {
+      const lat = position.coords.latitude;
+      const lng = position.coords.longitude;
+      const akurasi = position.coords.accuracy;
+      userPos = L.latLng(lat, lng);
+
+      // Update Teks Koordinat di Panel
+      document.getElementById('gps').innerText = lat.toFixed(5) + ', ' + lng.toFixed(5);
+
+      // Gambar Marker Posisi Realtime User di Peta
+      if (!user) {
+        user = L.marker(userPos).addTo(map).bindPopup("<b>Posisi Anda Sekarang</b>").openPopup();
+        userCircle = L.circle(userPos, { radius: akurasi, color: '#2980b9', fillOpacity: 0.1 }).addTo(map);
+        map.setView(userPos, 14); // Otomatis arahkan kamera ke lokasi user saat pertama kali ketemu
+      } else {
+        user.setLatLng(userPos);
+        userCircle.setLatLng(userPos);
+        userCircle.setRadius(akurasi);
+      }
+
+      // Hitung ulang analisis risiko spasial terhadap buffer patahan
+      cekRisiko();
+    },
+    (error) => {
+      // Deteksi jika terjadi eror sistem lokasi
+      const pesanError = {
+        1: "Akses lokasi ditolak! Harap izinkan GPS di browser Anda.",
+        2: "Sinyal GPS lemah atau tidak ditemukan.",
+        3: "Waktu pencarian GPS habis (Timeout)."
+      };
+      document.getElementById('gps').innerText = pesanError[error.code] || "GPS Error";
+    },
+    {
+      enableHighAccuracy: true, // Memaksa HP menggunakan GPS Satelit berkurasi tinggi, bukan BTS internet
+      maximumAge: 1000,         // Refresh setiap 1 detik
+      timeout: 10000
+    }
+  );
+}
+
+// Jalankan pelacakan lokasi setelah peta siap
+mulaiPelacakanGPS();
+
+function cekRisiko(){
+ if(!userPos) return;
+ let danger=false;
+
+ kml.eachLayer(function(layer){
+   if(layer.toGeoJSON){
+     try{
+      const gj=layer.toGeoJSON();
+      if(gj.geometry && (gj.geometry.type==='Polygon' || gj.geometry.type==='MultiPolygon')){
+           const pt=turf.point([userPos.lng,userPos.lat]);
+           if(turf.booleanPointInPolygon(pt,gj)) danger=true;
+      }
+     }catch(e){}
+   }
+ });
+
+ document.getElementById('risk').innerHTML =
+ danger ? '<b style="color:#c0392b;">🔴 Dalam Buffer Patahan</b>' : '<b style="color:#27ae60;">🟢 Di luar Buffer</b>';
+}
+
+map.on('click',e=>{
+ if(safePoint) map.removeLayer(safePoint);
+ safePoint=L.marker(e.latlng).addTo(map).bindPopup("Titik Tujuan").openPopup();
+});
+
+function buatRute(){
+ if(!userPos || !safePoint) return alert("Pastikan GPS aktif dan Anda sudah memilih titik tujuan di peta!");
+ if(route) map.removeControl(route);
+ route = L.Routing.control({
+  waypoints: [userPos, safePoint.getLatLng()],
+  createMarker: function() { return null; }
+ }).addTo(map);
+}
+
+function hapusRute(){
+ if(route) map.removeControl(route);
+ if(safePoint) map.removeLayer(safePoint);
+}
+
+function fokusGPS() {
+  if (userPos) {
+    map.setView(userPos, 15);
+  } else {
+    alert("Lokasi GPS Anda belum terkunci.");
+  }
+}
+</script>
+</body>
+</html>
